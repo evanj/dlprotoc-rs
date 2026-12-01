@@ -2,14 +2,24 @@
 
 use std::fmt::Write;
 
-use dlprotoc::{CPUArch, OS, download_unverified, protoc_hash};
+use dlprotoc::{CPUArch, Error, OS, protoc_hash};
+
+/// Downloads a protoc release without hash verification.
+fn download_unverified(os: OS, cpu: CPUArch, version: &str) -> Result<Vec<u8>, Error> {
+    let url = format!(
+        "https://github.com/protocolbuffers/protobuf/releases/download/v{version}/protoc-{version}-{os}-{cpu}.zip"
+    );
+    let response = reqwest::blocking::get(url)?.error_for_status()?;
+    let bytes = response.bytes()?;
+    Ok(bytes.to_vec())
+}
 
 fn hex_string(bytes: &[u8]) -> String {
-    let mut s = String::new();
+    let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        write!(s, "{byte:02x}").unwrap();
+        write!(output, "{byte:02x}").expect("writing to a string cannot fail");
     }
-    s
+    output
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

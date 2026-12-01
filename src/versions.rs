@@ -1,5 +1,6 @@
 use crate::error::Error;
 use hex_literal::hex;
+use sha2::{Sha256, digest::Output};
 use std::fmt::Display;
 
 /// Operating system used to run protoc. The Display trait returns the string used for protoc URLs.
@@ -107,23 +108,21 @@ impl Display for CPUArch {
     }
 }
 
-type Sha256HashResult = [u8; 32];
-
 /// Defines an expected hash for a specific protoc binary release.
 struct KnownVersion {
     os: OS,
     cpu: CPUArch,
     version: &'static str,
-    hash: Sha256HashResult,
+    hash: [u8; 32],
 }
 
 /// The most recent version of protoc that we know about.
 pub const LATEST_VERSION: &str = KNOWN_VERSIONS[KNOWN_VERSIONS.len() - 1].version;
 
-pub fn known_hash(os: OS, cpu: CPUArch, version: &str) -> Result<Sha256HashResult, Error> {
+pub fn known_hash(os: OS, cpu: CPUArch, version: &str) -> Result<Output<Sha256>, Error> {
     for known in KNOWN_VERSIONS {
         if known.os == os && known.cpu == cpu && known.version == version {
-            return Ok(known.hash);
+            return Ok(Output::<Sha256>::from(known.hash));
         }
     }
     Err(Error::from_string(format!(

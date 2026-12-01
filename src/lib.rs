@@ -25,9 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 */
 
-use std::{io::Cursor, path::Path};
+use std::{fmt::Write, io::Cursor, path::Path};
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, digest::Output};
 
 mod error;
 mod versions;
@@ -53,53 +53,68 @@ fn make_url(os: OS, cpu: CPUArch, version: &str) -> String {
     )
 }
 
-/// Downloads protoc without verifying the hash. This should only be used by the dlprotoc
-/// crate, and by the `protochashes` tool.
-///
-/// # Errors
-///
-/// Returns an error if it fails to fetch protoc over the Internet.
-pub fn download_unverified(os: OS, cpu: CPUArch, version: &str) -> Result<Vec<u8>, Error> {
-    let url = make_url(os, cpu, version);
-    let response = reqwest::blocking::get(url)?.error_for_status()?;
-    let bytes = response.bytes()?;
-
-    // Convert the Bytes struct into a plain Vec<u8> to avoid exposing dependencies
-    Ok(bytes.as_ref().to_vec())
-}
-
-fn fetch_current() -> Result<Vec<u8>, Error> {
+fn download_current() -> Result<Vec<u8>, Error> {
     let os = OS::current();
     let cpu = CPUArch::current();
     let version = versions::LATEST_VERSION;
 
     let expected_hash = known_hash(os, cpu, version)?;
-    let data = download_unverified(OS::current(), CPUArch::current(), version)?;
+    let url = make_url(os, cpu, version);
+    download_verified(&url, &expected_hash)
+}
+
+/// Downloads `url` and verifies that its SHA-256 hash is `expected_hash`.
+fn download_verified(url: &str, expected_hash: &Output<Sha256>) -> Result<Vec<u8>, Error> {
+    const MAX_BODY_PREVIEW_BYTES: usize = 100;
+
+    let response = reqwest::blocking::get(url)?.error_for_status()?;
+    let status = response.status();
+    let final_url = response.url().clone();
+    let headers = response.headers().clone();
+    let data = response.bytes()?;
     let actual_hash = protoc_hash(&data);
-    if expected_hash != actual_hash {
+    if *expected_hash != actual_hash {
+        let expected_hex = hex_string(expected_hash);
+        let actual_hex = hex_string(&actual_hash);
+        let received_bytes = data.len();
+        let preview_bytes = received_bytes.min(MAX_BODY_PREVIEW_BYTES);
+        let preview = String::from_utf8_lossy(&data[..preview_bytes]);
+        let redirect = if final_url.as_str() == url {
+            String::new()
+        } else {
+            format!(" (redirected to {final_url})")
+        };
         return Err(Error::from_string(format!(
-            "hash mismatch for {os} {cpu} {version}",
+            "protoc hash mismatch from url {url}{redirect}. Details:\n\
+             HTTP status: {status}\n\
+             response headers: {headers:?}\n\
+             received bytes: {received_bytes}\n\
+             expected SHA-256: {expected_hex}\n\
+             actual SHA-256: {actual_hex}\n\
+             body preview ({preview_bytes} of {received_bytes} bytes): {preview:?}"
         )));
     }
-    Ok(data)
+    Ok(data.to_vec())
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(output, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    output
 }
 
 /// Hashes data using the algorithm used to verify protoc binaries (currently SHA-256). This should
 /// only be used by the `protochashes` tool.
 #[must_use]
-pub fn protoc_hash(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let hash = hasher.finalize();
-
-    let mut result = [0; 32];
-    result.copy_from_slice(&hash);
-    result
+pub fn protoc_hash(data: &[u8]) -> Output<Sha256> {
+    Sha256::digest(data)
 }
 
 fn write_protoc(destination_dir: &Path) -> Result<(), Error> {
     // downloads protoc for the current platform, checking the hashes
-    let protoc_zip_bytes = fetch_current()?;
+    let protoc_zip_bytes = download_current()?;
 
     write_protoc_zip_data(destination_dir, &protoc_zip_bytes)
 }
@@ -146,6 +161,8 @@ fn write_protoc_zip_data(destination_dir: &Path, protoc_zip_bytes: &[u8]) -> Res
 #[cfg(test)]
 mod tests {
     use std::{ffi::OsStr, io::Write, process::Command};
+
+    use mockito::Server;
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     use super::*;
@@ -163,6 +180,147 @@ mod tests {
         assert_eq!(
             url,
             "https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-osx-aarch_64.zip"
+        );
+    }
+
+    #[test]
+    fn test_download_verified_accepts_matching_content() {
+        const PATH: &str = "/protoc.zip";
+        const BODY: &[u8] = b"expected archive";
+
+        let mut server = Server::new();
+        let response = server
+            .mock("GET", PATH)
+            .with_status(200)
+            .with_body(BODY)
+            .create();
+        let url = format!("{}{PATH}", server.url());
+
+        let data = download_verified(&url, &protoc_hash(BODY)).unwrap();
+        response.assert();
+        drop(server);
+        assert_eq!(data, BODY);
+    }
+
+    #[test]
+    fn test_hash_mismatch_reports_unexpected_response() {
+        check_hash_mismatch_response(false);
+    }
+
+    #[test]
+    fn test_hash_mismatch_reports_unexpected_response_after_redirect() {
+        check_hash_mismatch_response(true);
+    }
+
+    fn check_hash_mismatch_response(redirect: bool) {
+        const EXPECTED_BODY: &[u8] = b"expected archive";
+        const PATH: &str = "/protoc.zip";
+        const REDIRECT_PATH: &str = "/redirect";
+        const CONTENT_TYPE: &str = "text/html";
+        const BODY: &str = "<html><body>Unexpected download response</body></html>";
+        const EXPECTED_SHA256: &str =
+            "0508331db15079d51530033334552a1385fe894acb5307091fdeb8744adbdc9f";
+        const ACTUAL_SHA256: &str =
+            "d5c31f9154f530f5d9caa1666392e918d8952db727b92e4b46f4adcd26058eb6";
+
+        let mut server = Server::new();
+        let response = server
+            .mock("GET", PATH)
+            .with_status(200)
+            .with_header("content-type", CONTENT_TYPE)
+            .with_body(BODY)
+            .create();
+        let redirect_response = redirect.then(|| {
+            server
+                .mock("GET", REDIRECT_PATH)
+                .with_status(302)
+                .with_header("location", PATH)
+                .create()
+        });
+        let request_path = if redirect { REDIRECT_PATH } else { PATH };
+        let url = format!("{}{request_path}", server.url());
+        let final_url = format!("{}{PATH}", server.url());
+
+        let expected_hash = protoc_hash(EXPECTED_BODY);
+        let error = download_verified(&url, &expected_hash)
+            .expect_err("an unexpected response must fail hash verification");
+        response.assert();
+        if let Some(response) = redirect_response {
+            response.assert();
+        }
+        drop(server);
+        let expected_heading = if redirect {
+            format!("protoc hash mismatch from url {url} (redirected to {final_url}). Details:")
+        } else {
+            format!("protoc hash mismatch from url {url}. Details:")
+        };
+        let received_length = format!("received bytes: {}", BODY.len());
+        let expected_hash = format!("expected SHA-256: {EXPECTED_SHA256}");
+        let actual_hash = format!("actual SHA-256: {ACTUAL_SHA256}");
+        let required_details = [
+            ("heading", expected_heading.as_str()),
+            ("HTTP status", "HTTP status: 200 OK"),
+            ("content type", CONTENT_TYPE),
+            ("received byte count", received_length.as_str()),
+            ("expected SHA-256", expected_hash.as_str()),
+            ("actual SHA-256", actual_hash.as_str()),
+            ("response body preview", BODY),
+        ];
+        for (format_name, message) in [
+            ("Display", error.to_string()),
+            ("Debug", format!("{error:?}")),
+        ] {
+            println!("{format_name} (redirect={redirect}):\n{message}");
+            assert!(
+                message.contains("hash mismatch"),
+                "{format_name} reports the wrong error: {message}"
+            );
+            assert_eq!(
+                message.contains("(redirected to "),
+                redirect,
+                "{format_name} must include redirect details only after a redirect: {message}"
+            );
+            for (name, value) in required_details {
+                assert!(
+                    message.contains(value),
+                    "{format_name} is missing {name}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hash_mismatch_limits_body_preview() {
+        const PATH: &str = "/protoc.zip";
+        const PREVIEW_BYTES: usize = 100;
+        const OMITTED: &str = "omitted response text";
+        const EXPECTED_BODY: &[u8] = b"expected archive";
+
+        let preview = "x".repeat(PREVIEW_BYTES);
+        let body = format!("{preview}{OMITTED}");
+        let mut server = Server::new();
+        let response = server
+            .mock("GET", PATH)
+            .with_status(200)
+            .with_body(&body)
+            .create();
+        let url = format!("{}{PATH}", server.url());
+
+        let error = download_verified(&url, &protoc_hash(EXPECTED_BODY)).unwrap_err();
+        response.assert();
+        drop(server);
+        let expected_preview = format!(
+            "body preview ({PREVIEW_BYTES} of {} bytes): {preview:?}",
+            body.len()
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&expected_preview),
+            "wrong preview: {message}"
+        );
+        assert!(
+            !message.contains(OMITTED),
+            "preview exceeds its limit: {message}"
         );
     }
 
@@ -254,7 +412,7 @@ message M {
 
     /// Tests most of the code without downloading anything.
     #[test]
-    fn test_unpack_fetch_fake() {
+    fn test_unpack_download_fake() {
         let mut zip_data = Vec::new();
         let mut zip_w = ZipWriter::new(Cursor::new(&mut zip_data));
         let exe_options = SimpleFileOptions::default().unix_permissions(0o755);
