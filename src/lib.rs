@@ -74,6 +74,7 @@ fn download_verified(url: &str, expected_hash: &Output<Sha256>) -> Result<Vec<u8
     let data = response.bytes()?;
     let actual_hash = protoc_hash(&data);
     if *expected_hash != actual_hash {
+        // create a detailed error message to help debug the cause
         let expected_hex = hex_string(expected_hash);
         let actual_hex = hex_string(&actual_hash);
         let received_bytes = data.len();
