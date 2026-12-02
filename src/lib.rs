@@ -32,6 +32,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
 use sha2::{Digest, Sha256, digest::Output};
 
 mod error;
@@ -50,6 +53,8 @@ const CARGO_BUILD_OUT_ENV_VAR: &str = "OUT_DIR";
 // Prost uses the PROTOC env var to find the protoc executable. See:
 // https://docs.rs/prost-build/latest/prost_build/#sourcing-protoc
 const PROST_PROTOC_ENV_VAR: &str = "PROTOC";
+
+const PROTOC_EXE_ZIP_PATH: &str = "bin/protoc";
 
 /// Returns the path to the Cargo `target` directory that contains `out_dir`.
 ///
@@ -198,7 +203,7 @@ pub fn download_protoc() -> Result<(), Error> {
         write_protoc(&protoc_distribution_path)?;
     }
 
-    let protoc_path = protoc_distribution_path.join("bin").join("protoc");
+    let protoc_path = protoc_distribution_path.join(PROTOC_EXE_ZIP_PATH);
     unsafe {
         std::env::set_var(PROST_PROTOC_ENV_VAR, protoc_path);
     }
@@ -206,12 +211,45 @@ pub fn download_protoc() -> Result<(), Error> {
     Ok(())
 }
 
-/// Extracts files from the protoc distribution Zip data into `destination_dir`. This makes it
-/// easier to test the code without downloading anything.
+/// Extracts and checks a protoc archive, then renames it to `destination_dir`.
+/// The temporary directory has the same parent as `destination_dir`.
 fn write_protoc_zip_data(destination_dir: &Path, protoc_zip_bytes: &[u8]) -> Result<(), Error> {
     let mut zip = zip::ZipArchive::new(Cursor::new(&protoc_zip_bytes))?;
-    zip.extract(destination_dir)?;
-    Ok(())
+    let parent = destination_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary_dir = parent.join(format!(".dlprotoc-{}", std::process::id()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&temporary_dir)?;
+
+    let result = (|| {
+        zip.extract(&temporary_dir)?;
+        if !has_executable_protoc(&temporary_dir) {
+            return Err(Error::from_string(format!(
+                "protoc executable is missing or not executable: {}",
+                temporary_dir.join(PROTOC_EXE_ZIP_PATH).display()
+            )));
+        }
+        // Another build can publish the same distribution before this rename.
+        match fs::rename(&temporary_dir, destination_dir) {
+            Err(error) if !has_executable_protoc(destination_dir) => Err(error.into()),
+            _ => Ok(()),
+        }
+    })();
+    let _cleanup = fs::remove_dir_all(&temporary_dir);
+    result
+}
+
+fn has_executable_protoc(directory: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(directory.join(PROTOC_EXE_ZIP_PATH)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    metadata.is_file()
 }
 
 #[cfg(test)]
@@ -560,7 +598,7 @@ message M {
         let mut zip_data = Vec::new();
         let mut zip_w = ZipWriter::new(Cursor::new(&mut zip_data));
         let exe_options = SimpleFileOptions::default().unix_permissions(0o755);
-        zip_w.start_file("bin/protoc", exe_options).unwrap();
+        zip_w.start_file(PROTOC_EXE_ZIP_PATH, exe_options).unwrap();
         let script_contents = format!("#!/bin/sh\necho protoc fake version {LATEST_VERSION}\n");
         zip_w.write_all(script_contents.as_bytes()).unwrap();
 
@@ -577,6 +615,68 @@ message M {
         check_write_protoc(|destination| write_protoc_zip_data(destination, &zip_data));
     }
 
+    fn test_zip(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, mode, contents) in entries {
+            writer
+                .start_file(name, SimpleFileOptions::default().unix_permissions(mode))
+                .unwrap();
+            writer.write_all(contents).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn test_unpack_rejects_missing_or_non_executable_protoc() {
+        const CONTENTS: &[u8] = b"not executable";
+        const READ_ONLY_MODE: u32 = 0o644;
+        for name in ["README.txt", PROTOC_EXE_ZIP_PATH] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let destination = tempdir.path().join("protoc");
+            let zip = test_zip(&[(name, READ_ONLY_MODE, CONTENTS)]);
+
+            let error = write_protoc_zip_data(&destination, &zip).unwrap_err();
+            assert!(error.to_string().contains("protoc"), "{error}");
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(tempdir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn test_unpack_failure_does_not_publish_destination() {
+        const EXECUTABLE_MODE: u32 = 0o755;
+        const FILE_MODE: u32 = 0o644;
+        const CONTENTS: &[u8] = b"contents";
+        let zip = test_zip(&[
+            (PROTOC_EXE_ZIP_PATH, EXECUTABLE_MODE, CONTENTS),
+            ("include", FILE_MODE, CONTENTS),
+            ("include/invalid.proto", FILE_MODE, CONTENTS),
+        ]);
+        let tempdir = tempfile::tempdir().unwrap();
+        let destination = tempdir.path().join("protoc");
+
+        assert!(write_protoc_zip_data(&destination, &zip).is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(tempdir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_unpack_accepts_another_completed_download() {
+        const EXECUTABLE_MODE: u32 = 0o755;
+        const CONTENTS: &[u8] = b"executable";
+        let zip = test_zip(&[(PROTOC_EXE_ZIP_PATH, EXECUTABLE_MODE, CONTENTS)]);
+        let tempdir = tempfile::tempdir().unwrap();
+        let destination = tempdir.path().join("protoc");
+
+        write_protoc_zip_data(&destination, &zip).unwrap();
+        write_protoc_zip_data(&destination, &zip).unwrap();
+        assert_eq!(
+            fs::read(destination.join(PROTOC_EXE_ZIP_PATH)).unwrap(),
+            CONTENTS
+        );
+        assert_eq!(fs::read_dir(tempdir.path()).unwrap().count(), 1);
+    }
+
     fn check_write_protoc(write_protoc_fn: impl Fn(&Path) -> Result<(), Error>) {
         let tempdir = tempfile::tempdir().unwrap();
         let protoc_zip_dir_path = tempdir.path().join("protoc_zip");
@@ -587,7 +687,7 @@ message M {
         assert!(protoc_zip_dir_path.join("include").is_dir());
 
         // run protoc and make sure it "works"
-        let protoc_path = protoc_zip_dir_path.join("bin").join("protoc");
+        let protoc_path = protoc_zip_dir_path.join(PROTOC_EXE_ZIP_PATH);
         let output = Command::new(protoc_path).arg("--version").output().unwrap();
         let version_output = String::from_utf8_lossy(&output.stdout);
         let expected_end = format!("{LATEST_VERSION}\n");
