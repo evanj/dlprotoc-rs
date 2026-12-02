@@ -37,6 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 For a complete example, see [protoc-cargo-example-rs](https://github.com/evanj/protoc-cargo-example-rs).
 
 
+## Cache Policy
+
+This crate unpacks protoc releases into `target/.dlprotoc-cache/protoc-{version}-{os}-{arch}` so it is downloaded once per repository, rather than once per build configuration. If dlprotoc cannot cannot find Cargo's target directory, it falls back to Cargo's `OUT_DIR`. Note: This departs from Cargo's [policy for build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script) ("scripts should not modify any files outside of that directory").
+
+
 ## Trust/Security
 
 This downloads pre-compiled executables on Github, which is somewhat dangerous. You need to trust:

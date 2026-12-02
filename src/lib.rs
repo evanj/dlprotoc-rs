@@ -25,7 +25,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 */
 
-use std::{fmt::Write, io::Cursor, path::Path};
+use std::{
+    fmt::Write,
+    fs::{self, File},
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+};
 
 use sha2::{Digest, Sha256, digest::Output};
 
@@ -45,6 +50,55 @@ const CARGO_BUILD_OUT_ENV_VAR: &str = "OUT_DIR";
 // Prost uses the PROTOC env var to find the protoc executable. See:
 // https://docs.rs/prost-build/latest/prost_build/#sourcing-protoc
 const PROST_PROTOC_ENV_VAR: &str = "PROTOC";
+
+/// Returns the path to the Cargo `target` directory that contains `out_dir`.
+///
+/// This directory is usually named `target` but can be configured e.g. with `--target-dir`.
+/// To find it, we look for a [`CACHEDIR.TAG` file](https://bford.info/cachedir/) that contains
+/// "created by cargo" at the beginning of the file.
+fn find_target(out_dir: &Path) -> Option<&Path> {
+    // From the specification: https://bford.info/cachedir/
+    const CACHEDIR_FILE_NAME: &str = "CACHEDIR.TAG";
+    const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    // look for CACHEDIR_CARGO_STRING in the first CACHEDIR_MAX_READ_BYTES of the file
+    const CACHEDIR_CARGO_STRING: &str = "created by cargo";
+    const CACHEDIR_MAX_READ_BYTES: u64 = 512;
+
+    for directory in out_dir.ancestors() {
+        // CACHEDIR.TAG must be a regular file with the signature
+        let cachedir_file_path = directory.join(CACHEDIR_FILE_NAME);
+        if !fs::symlink_metadata(&cachedir_file_path).is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        let Ok(file) = File::open(cachedir_file_path) else {
+            continue;
+        };
+        let mut contents = String::new();
+        if file
+            .take(CACHEDIR_MAX_READ_BYTES)
+            .read_to_string(&mut contents)
+            .is_ok()
+            && contents.as_bytes().starts_with(CACHEDIR_SIGNATURE)
+            && contents.contains(CACHEDIR_CARGO_STRING)
+        {
+            return Some(directory);
+        }
+    }
+    None
+}
+
+fn protoc_distribution_path(out_dir: &Path) -> PathBuf {
+    let cache_dir = find_target(out_dir).map_or_else(
+        || out_dir.to_path_buf(),
+        |target| target.join(".dlprotoc-cache"),
+    );
+    cache_dir.join(format!(
+        "protoc-{}-{}-{}",
+        versions::LATEST_VERSION,
+        OS::current(),
+        CPUArch::current()
+    ))
+}
 
 /// Returns the URL to download the protoc release. The version is the format major.minor, such as "27.0".
 fn make_url(os: OS, cpu: CPUArch, version: &str) -> String {
@@ -120,8 +174,10 @@ fn write_protoc(destination_dir: &Path) -> Result<(), Error> {
     write_protoc_zip_data(destination_dir, &protoc_zip_bytes)
 }
 
-/// Downloads protoc to the `OUT_DIR` environment variable and sets the `PROTOC` environment
-/// variable so prost-build or tonic-build can find it.
+/// Downloads protoc into a cache and sets `PROTOC` so prost-build or tonic-build can find it.
+///
+/// The cache is in Cargo's target directory, or inside `OUT_DIR` if that directory cannot be found.
+/// Each protoc version and host platform has a separate cache entry.
 ///
 /// Intended to be called from a Cargo build script (`build.rs`).
 ///
@@ -132,9 +188,8 @@ fn write_protoc(destination_dir: &Path) -> Result<(), Error> {
 pub fn download_protoc() -> Result<(), Error> {
     let out_dir = std::env::var(CARGO_BUILD_OUT_ENV_VAR)
         .map_err(|e| Error::with_prefix(format!("env var {CARGO_BUILD_OUT_ENV_VAR}"), e))?;
-    let protoc_distribution_path = Path::new(&out_dir).join("protoc_zip");
+    let protoc_distribution_path = protoc_distribution_path(Path::new(&out_dir));
     if protoc_distribution_path.exists() {
-        // TODO: version the download so updates are applied: Does Cargo solve this for us?
         println!(
             "dlprotoc: warning: not downloading; protoc already exists at {}",
             protoc_distribution_path.display()
@@ -168,6 +223,94 @@ mod tests {
 
     use super::*;
     use versions::LATEST_VERSION;
+
+    #[test]
+    fn test_find_target() {
+        const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+        const TAG: &str = "CACHEDIR.TAG";
+        const CARGO_COMMENT: &str = "# This file is a cache directory tag created by cargo.";
+        const INVALID: &str = "not a cache directory tag";
+        const CARGO_MARKER: &str = "created by cargo";
+        const READ_LIMIT: usize = 512;
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let target = tempdir.path().join("cargo-output");
+        let nested_target = target.join("debug/target");
+        let out_dir = nested_target.join("build/test/out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        assert_eq!(find_target(&out_dir), None);
+        fs::write(nested_target.join(TAG), SIGNATURE).unwrap();
+        assert_eq!(find_target(&out_dir), None);
+        fs::write(
+            nested_target.join(TAG),
+            format!("{INVALID}\n{CARGO_COMMENT}\n"),
+        )
+        .unwrap();
+        assert_eq!(find_target(&out_dir), None);
+
+        let cargo_tag = format!("{SIGNATURE}\n{CARGO_COMMENT}\n");
+        fs::write(target.join(TAG), &cargo_tag).unwrap();
+        assert_eq!(find_target(&out_dir), Some(target.as_path()));
+        assert_eq!(find_target(&target), Some(target.as_path()));
+
+        fs::write(nested_target.join(TAG), SIGNATURE).unwrap();
+        assert_eq!(find_target(&out_dir), Some(target.as_path()));
+        fs::write(nested_target.join(TAG), &cargo_tag).unwrap();
+        assert_eq!(find_target(&out_dir), Some(nested_target.as_path()));
+        assert_eq!(find_target(&nested_target), Some(nested_target.as_path()));
+
+        let padding = " ".repeat(READ_LIMIT - SIGNATURE.len() - CARGO_MARKER.len());
+        fs::write(
+            nested_target.join(TAG),
+            format!("{SIGNATURE}{padding}{CARGO_MARKER}"),
+        )
+        .unwrap();
+        assert_eq!(find_target(&out_dir), Some(nested_target.as_path()));
+        fs::write(
+            nested_target.join(TAG),
+            format!("{SIGNATURE} {padding}{CARGO_MARKER}"),
+        )
+        .unwrap();
+        assert_eq!(find_target(&out_dir), Some(target.as_path()));
+
+        fs::write(nested_target.join(TAG), format!(" {cargo_tag}")).unwrap();
+        assert_eq!(find_target(&out_dir), Some(target.as_path()));
+        fs::remove_file(nested_target.join(TAG)).unwrap();
+        fs::create_dir(nested_target.join(TAG)).unwrap();
+        assert_eq!(find_target(&out_dir), Some(target.as_path()));
+    }
+
+    #[test]
+    fn test_protoc_distribution_path() {
+        const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n";
+        let tempdir = tempfile::tempdir().unwrap();
+        let target = tempdir.path().join("cargo-output");
+        let debug_out = target.join("debug/build/example/out");
+        let release_out = target.join("release/build/example/out");
+        fs::create_dir_all(&debug_out).unwrap();
+        fs::create_dir_all(&release_out).unwrap();
+        let distribution = format!(
+            "protoc-{}-{}-{}",
+            LATEST_VERSION,
+            OS::current(),
+            CPUArch::current()
+        );
+
+        assert_eq!(
+            protoc_distribution_path(&debug_out),
+            debug_out.join(&distribution)
+        );
+        assert_eq!(
+            protoc_distribution_path(&release_out),
+            release_out.join(&distribution)
+        );
+
+        fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        let shared = target.join(".dlprotoc-cache").join(&distribution);
+        assert_eq!(protoc_distribution_path(&debug_out), shared);
+        assert_eq!(protoc_distribution_path(&release_out), shared);
+    }
 
     #[test]
     fn test_make_url() {
