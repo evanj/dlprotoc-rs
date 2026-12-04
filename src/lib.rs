@@ -23,6 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+To download from a mirror, use [`download_protoc_from_base_url`].
 */
 
 use std::{
@@ -55,6 +57,7 @@ const CARGO_BUILD_OUT_ENV_VAR: &str = "OUT_DIR";
 const PROST_PROTOC_ENV_VAR: &str = "PROTOC";
 
 const PROTOC_EXE_ZIP_PATH: &str = "bin/protoc";
+const DEFAULT_BASE_URL: &str = "https://github.com/";
 
 /// Returns the path to the Cargo `target` directory that contains `out_dir`.
 ///
@@ -106,19 +109,20 @@ fn protoc_distribution_path(out_dir: &Path) -> PathBuf {
 }
 
 /// Returns the URL to download the protoc release. The version is the format major.minor, such as "27.0".
-fn make_url(os: OS, cpu: CPUArch, version: &str) -> String {
+fn make_url(base_url: &str, os: OS, cpu: CPUArch, version: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
     format!(
-        "https://github.com/protocolbuffers/protobuf/releases/download/v{version}/protoc-{version}-{os}-{cpu}.zip"
+        "{base_url}/protocolbuffers/protobuf/releases/download/v{version}/protoc-{version}-{os}-{cpu}.zip"
     )
 }
 
-fn download_current() -> Result<Vec<u8>, Error> {
+fn download_current(base_url: &str) -> Result<Vec<u8>, Error> {
     let os = OS::current();
     let cpu = CPUArch::current();
     let version = versions::LATEST_VERSION;
 
     let expected_hash = known_hash(os, cpu, version)?;
-    let url = make_url(os, cpu, version);
+    let url = make_url(base_url, os, cpu, version);
     download_verified(&url, &expected_hash)
 }
 
@@ -172,25 +176,36 @@ pub fn protoc_hash(data: &[u8]) -> Output<Sha256> {
     Sha256::digest(data)
 }
 
-fn write_protoc(destination_dir: &Path) -> Result<(), Error> {
+fn write_protoc(destination_dir: &Path, base_url: &str) -> Result<(), Error> {
     // downloads protoc for the current platform, checking the hashes
-    let protoc_zip_bytes = download_current()?;
+    let protoc_zip_bytes = download_current(base_url)?;
 
     write_protoc_zip_data(destination_dir, &protoc_zip_bytes)
 }
 
 /// Downloads protoc into a cache and sets `PROTOC` so prost-build or tonic-build can find it.
 ///
-/// The cache is in Cargo's target directory, or inside `OUT_DIR` if that directory cannot be found.
-/// Each protoc version and host platform has a separate cache entry.
-///
-/// Intended to be called from a Cargo build script (`build.rs`).
+/// Intended to be called from a Cargo build script (`build.rs`). To download from a mirror instead
+/// of Github, see [`download_protoc_from_base_url`].
 ///
 /// # Errors
 ///
 /// Returns an [`Error`] if it fails to fetch protoc over the Internet, fails to verify it, or
 /// fails to unzip it.
 pub fn download_protoc() -> Result<(), Error> {
+    download_protoc_from_base_url(DEFAULT_BASE_URL)
+}
+
+/// Downloads protoc from a custom base URL into a cache and sets `PROTOC`.
+///
+/// This is the same as [`download_protoc`], downloads from a mirror instead of Github.
+/// The default base URL is `https://github.com/`. The URLs created by this crate look like:
+/// `{base_url}/protocolbuffers/protobuf/releases/download/v{version}/protoc-{version}-{os}-{arch}.zip`.
+///
+/// # Errors
+///
+/// See [`download_protoc`].
+pub fn download_protoc_from_base_url(base_url: &str) -> Result<(), Error> {
     let out_dir = std::env::var(CARGO_BUILD_OUT_ENV_VAR)
         .map_err(|e| Error::with_prefix(format!("env var {CARGO_BUILD_OUT_ENV_VAR}"), e))?;
     let protoc_distribution_path = protoc_distribution_path(Path::new(&out_dir));
@@ -200,7 +215,7 @@ pub fn download_protoc() -> Result<(), Error> {
             protoc_distribution_path.display()
         );
     } else {
-        write_protoc(&protoc_distribution_path)?;
+        write_protoc(&protoc_distribution_path, base_url)?;
     }
 
     let protoc_path = protoc_distribution_path.join(PROTOC_EXE_ZIP_PATH);
@@ -352,17 +367,76 @@ mod tests {
 
     #[test]
     fn test_make_url() {
-        let url = make_url(OS::Linux, CPUArch::X86_64, "27.0");
+        let url = make_url(DEFAULT_BASE_URL, OS::Linux, CPUArch::X86_64, "27.0");
         assert_eq!(
             url,
             "https://github.com/protocolbuffers/protobuf/releases/download/v27.0/protoc-27.0-linux-x86_64.zip"
         );
 
-        let url = make_url(OS::OSX, CPUArch::AArch64, "26.1");
+        let url = make_url(DEFAULT_BASE_URL, OS::OSX, CPUArch::AArch64, "26.1");
         assert_eq!(
             url,
             "https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-osx-aarch_64.zip"
         );
+    }
+
+    #[test]
+    fn test_make_url_accepts_base_url_with_or_without_trailing_slash() {
+        for base_url in [
+            "https://github.com",
+            "https://depot-read-api-github-releases.us1.ddbuild.io/internal/mirror/github-releases",
+        ] {
+            let expected = format!(
+                "{base_url}/protocolbuffers/protobuf/releases/download/v27.0/protoc-27.0-linux-x86_64.zip"
+            );
+            for suffix in ["", "/"] {
+                assert_eq!(
+                    make_url(
+                        &format!("{base_url}{suffix}"),
+                        OS::Linux,
+                        CPUArch::X86_64,
+                        "27.0"
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_download_current_uses_base_url_and_verifies_hash() {
+        const BODY: &str = "unexpected mirror content";
+        let os = OS::current();
+        let cpu = CPUArch::current();
+        let path = format!(
+            "/internal/mirror/github-releases/protocolbuffers/protobuf/releases/download/v{LATEST_VERSION}/protoc-{LATEST_VERSION}-{os}-{cpu}.zip"
+        );
+        let expected_hash = hex_string(&known_hash(os, cpu, LATEST_VERSION).unwrap());
+        let mut server = Server::new();
+        for suffix in ["", "/"] {
+            let response = server
+                .mock("GET", path.as_str())
+                .with_status(200)
+                .with_body(BODY)
+                .expect(1)
+                .create();
+            let base_url = format!("{}/internal/mirror/github-releases{suffix}", server.url());
+
+            let error = download_current(&base_url).unwrap_err().to_string();
+            response.assert();
+            assert!(
+                error.contains(&format!(
+                    "protoc hash mismatch from url {}{path}",
+                    server.url()
+                )),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("expected SHA-256: {expected_hash}")),
+                "{error}"
+            );
+        }
+        drop(server);
     }
 
     #[test]

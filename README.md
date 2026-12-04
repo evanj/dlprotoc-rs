@@ -23,7 +23,13 @@ An alternative is the [protobuf-src crate](https://crates.io/crates/protobuf-src
 
 ## Quick Start
 
-Add `dlprotoc` to
+Add `dlprotoc` to `Cargo.toml` in the `[build-dependencies]` section:
+
+```toml
+[build-dependencies]
+dlprotoc = "0"
+```
+
 In `build.rs`, call `dlprotoc::download_protoc()` before calling `compile_protos(...)`:
 
 ```rust
@@ -42,11 +48,16 @@ For a complete example, see [protoc-cargo-example-rs](https://github.com/evanj/p
 This crate unpacks protoc releases into `target/.dlprotoc-cache/protoc-{version}-{os}-{arch}` so it is downloaded once per repository, rather than once per build configuration. If dlprotoc cannot cannot find Cargo's target directory, it falls back to Cargo's `OUT_DIR`. Note: This departs from Cargo's [policy for build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script) ("scripts should not modify any files outside of that directory").
 
 
+## Downloading from a mirror
+
+Use `download_protoc_from_base_url()` to replace `https://github.com/` in the Github Releases URL with your custom `base_url`. For example, if you call `download_protoc_from_base_url("https://example.com/xyz/abc/")` it will download from the URL: `https://example.com/xyz/abc/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-aarch_64.zip`.
+
+
 ## Trust/Security
 
 This downloads pre-compiled executables on Github, which is somewhat dangerous. You need to trust:
 
-* The SHA256 hashes embedded in the source code are for protoc binaries that are non-malicious. The hashes are from Google's Github releases.
+* The SHA256 hashes embedded in the dlprotoc source code are for protoc binaries that are non-malicious. The hashes are from Google's Github releases.
 * The crate does not have bugs, and will not run protoc binaries that have not been seen before.
 * Crates.io: Must give you a non-malicious version of this crate.
 * Google Protobuf maintainers: Uploads non-malicious protoc binaries to Github.
