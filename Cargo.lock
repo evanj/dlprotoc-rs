@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "dlprotoc"
-version = "0.4.16+37.0"
+version = "0.4.17+37.0"
 dependencies = [
  "hex-literal",
  "mockito",

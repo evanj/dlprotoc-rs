@@ -1,6 +1,4 @@
-use crate::error::Error;
 use hex_literal::hex;
-use sha2::{Sha256, digest::Output};
 use std::fmt::Display;
 
 /// Operating system used to run protoc. The Display trait returns the string used for protoc URLs.
@@ -8,11 +6,8 @@ use std::fmt::Display;
 pub enum OS {
     /// Linux: "linux" in protoc URLs.
     Linux,
-    /// Mac OS X / Darwin: "macos" in protoc URLs.
-    #[expect(
-        clippy::upper_case_acronyms,
-        reason = "OSX is a permitted all-caps acronym"
-    )]
+    /// Mac OS X / Darwin: "osx" in protoc URLs, but "macos" in Rust.
+    #[expect(clippy::upper_case_acronyms, reason = "OSX is the name")]
     OSX,
     // TODO: Windows,
 }
@@ -60,11 +55,10 @@ impl Display for OS {
 /// CPU architecture used to run protoc. The Display trait returns the string used for protoc URLs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CPUArch {
-    /// ARM AArch64: "aarch64" in protoc URLs.
-    #[allow(clippy::doc_markdown)]
+    /// Arm AArch64: `"aarch_64"` in protoc URLs, but `"aarch64"` in Rust.
+    #[expect(clippy::doc_markdown, reason = "AArch64 is the official name")]
     AArch64,
-    /// Intel/AMD x86-64: "x86_64" in protoc URLs.
-    #[allow(clippy::doc_markdown)]
+    /// Intel/AMD x86-64: `"x86_64"` in protoc URLs.
     X86_64,
 }
 
@@ -108,27 +102,25 @@ impl Display for CPUArch {
     }
 }
 
-/// Defines an expected hash for a specific protoc binary release.
-struct KnownVersion {
-    os: OS,
-    cpu: CPUArch,
-    version: &'static str,
-    hash: [u8; 32],
+/// Stores the hash for a specific protoc binary release.
+pub(crate) struct KnownVersion {
+    pub(crate) version: &'static str,
+    pub(crate) os: OS,
+    pub(crate) cpu: CPUArch,
+    pub(crate) hash: [u8; 32],
+}
+
+impl KnownVersion {
+    /// Returns the release and hash matching `version`, `os`, and `cpu` if it exists.
+    pub(crate) fn get(version: &str, os: OS, cpu: CPUArch) -> Option<&'static Self> {
+        KNOWN_VERSIONS
+            .iter()
+            .find(|known| known.version == version && known.os == os && known.cpu == cpu)
+    }
 }
 
 /// The most recent version of protoc that we know about.
 pub const LATEST_VERSION: &str = KNOWN_VERSIONS[KNOWN_VERSIONS.len() - 1].version;
-
-pub fn known_hash(os: OS, cpu: CPUArch, version: &str) -> Result<Output<Sha256>, Error> {
-    for known in KNOWN_VERSIONS {
-        if known.os == os && known.cpu == cpu && known.version == version {
-            return Ok(Output::<Sha256>::from(known.hash));
-        }
-    }
-    Err(Error::from_string(format!(
-        "unknown hash for {os} {cpu} {version}"
-    )))
-}
 
 /// All binary releases of protoc we know about. This is in increasing version number order.
 const KNOWN_VERSIONS: &[KnownVersion] = &[
@@ -659,7 +651,8 @@ mod tests {
     #[test]
     fn test_known_hash() {
         // ensure we know a hash for the current platform
-        known_hash(OS::current(), CPUArch::current(), LATEST_VERSION).unwrap();
+        KnownVersion::get(LATEST_VERSION, OS::current(), CPUArch::current())
+            .expect("LATEST_VERSION should exist on this platform");
     }
 
     #[test]

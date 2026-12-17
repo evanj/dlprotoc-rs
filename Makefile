@@ -3,8 +3,9 @@ all:
 	cargo fmt
 	# disallow warnings so they fail CI
 	cargo clippy --all-targets -- -D warnings
-	# fail for rustdoc warnings
+	# Build rustdoc and run doctests, failing on documentation warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+	RUSTDOCFLAGS="-D warnings" cargo test --doc
 	cargo verify-project
 	cargo audit
 

@@ -2,20 +2,11 @@
 edition = "2024"
 name = "dlprotoc"
 # The version is the crate version + protoc version
-version = "0.4.16+37.0"
+version = "0.4.17+37.0"
 description = "Downloads protoc Protocol Buffers compiler for Cargo builds"
 readme = "README.md"
-keywords = [
-    "protobuf",
-    "serialization",
-    "protoc",
-    "prost",
-    "tonic",
-]
-categories = [
-    "development-tools::build-utils",
-    "encoding",
-]
+keywords = ["protobuf", "serialization", "protoc", "prost", "tonic"]
+categories = ["development-tools::build-utils", "encoding"]
 license = "MIT"
 repository = "https://github.com/evanj/dlprotoc-rs"
 
@@ -24,14 +15,30 @@ nursery = "deny"
 pedantic = "deny"
 style = "deny"
 cargo = "deny"
-option_if_let_else =  { level = "allow", priority = 1 }
+
+option_if_let_else = { level = "allow", priority = 1 }
 multiple_crate_versions = { level = "allow", priority = 1 }
+# allow paths using Debug in format strings e.g. format!("error {some_path:?}")
+unnecessary_debug_formatting = { level = "allow", priority = 1 }
+# allow pub(crate) in private modules: ensures we don't lose it on a future change
+redundant_pub_crate = { level = "allow", priority = 1 }
+
+# Require expect instead of allow
+allow_attributes = "deny" # use #[expect(...)] instead of #[allow(...)]
+# Require reasons on allow/expect
+allow_attributes_without_reason = "deny"
 
 [dependencies]
 # attempt to shrink dependencies
-reqwest = { version = "0", default-features = false, features = ["http2", "default-tls", "blocking"] }
+reqwest = { version = "0", default-features = false, features = [
+  "http2",
+  "default-tls",
+  "blocking",
+] }
 sha2 = { version = "0", default-features = false }
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = [
+  "deflate-flate2-zlib-rs",
+] }
 hex-literal = "1"
 
 [dev-dependencies]

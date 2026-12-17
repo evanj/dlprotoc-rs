@@ -18,7 +18,7 @@ Caused by:
   Error: Custom { kind: NotFound, error: "Could not find `protoc`. If `protoc` is installed, try setting the `PROTOC` environment variable to the path of the `protoc` binary. To install it on Debian, run `apt-get install protobuf-compiler`. It is also available at https://github.com/protocolbuffers/protobuf/releases  For more information: https://docs.rs/prost-build/#sourcing-protoc" }
 ```
 
-An alternative is the [protobuf-src crate](https://crates.io/crates/protobuf-src), which compiles protoc from source. Unfortunately, compiling protoc is quite slow (approximately 2 minutes on my 4 core Intel desktop from 2020), and requires `cmake` and a C++ compiler. This crate only requires Rust.
+An alternative is the [protobuf-src crate](https://crates.io/crates/protobuf-src), which compiles protoc from source. Unfortunately, compiling protoc is quite slow (approximately 2 minutes on my 4 core Intel desktop from 2020), and requires `cmake` and a C++ compiler. This crate requires Rust and a C/C++ compiler for Rustls/AWS-LC.
 
 
 ## Quick Start
@@ -45,22 +45,22 @@ For a complete example, see [protoc-cargo-example-rs](https://github.com/evanj/p
 
 ## Cache Policy
 
-This crate unpacks protoc releases into `target/.dlprotoc-cache/protoc-{version}-{os}-{arch}` so it is downloaded once per repository, rather than once per build configuration. If dlprotoc cannot cannot find Cargo's target directory, it falls back to Cargo's `OUT_DIR`. Note: This departs from Cargo's [policy for build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script) ("scripts should not modify any files outside of that directory").
+This crate unpacks protoc releases into a directory matching the protoc version and host: `protoc-{version}-{os}-{arch}`. By default, looks for Cargo's `target` directory, and uses `target/.dlprotoc-cache` so protoc is downloaded once per repository, rather than once per build configuration. If dlprotoc cannot find Cargo's target directory, it creates the protoc directory in Cargo's `OUT_DIR` environment variable. Note: This is an intentional violation of Cargo's [policy for build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script) ("scripts should not modify any files outside of that directory").
 
 
 ## Downloading from a mirror
 
-Use `download_protoc_from_base_url()` to replace `https://github.com/` in the Github Releases URL with your custom `base_url`. For example, if you call `download_protoc_from_base_url("https://example.com/xyz/abc/")` it will download from the URL: `https://example.com/xyz/abc/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-aarch_64.zip`.
+Use `ProtocDownloader` to configure a list of base URLs to try. Each base URL replaces `https://github.com/` in the Github Releases URL. For example, calling `base_urls(["https://example.com/xyz/"])` will download from the URL: `https://example.com/xyz/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-linux-aarch_64.zip`. To try Github, add `GITHUB_BASE_URL` to the `base_urls` list.
 
 
 ## Trust/Security
 
-This downloads pre-compiled executables on Github, which is somewhat dangerous. You need to trust:
+This downloads pre-compiled executables from Github, which is somewhat dangerous. I have tried to be somewhat paranoid, but you need to trust that the following are true:
 
-* The SHA256 hashes embedded in the dlprotoc source code are for protoc binaries that are non-malicious. The hashes are from Google's Github releases.
-* The crate does not have bugs, and will not run protoc binaries that have not been seen before.
-* Crates.io: Must give you a non-malicious version of this crate.
-* Google Protobuf maintainers: Uploads non-malicious protoc binaries to Github.
+* The Google Protobuf maintainers only upload safe/non-malicious protoc binaries to Github.
+* The SHA256 hashes in the dlprotoc code correspond to the Protobuf releases.
+* The dlprotoc crate only unpacks protoc binaries after verifying them.
+* Crates.io must give you a non-malicious version of the dlprotoc crate.
 
 
 ## Updating to new protoc releases (for maintainers)

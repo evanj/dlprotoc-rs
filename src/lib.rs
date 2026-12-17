@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-To download from a mirror, use [`download_protoc_from_base_url`].
+To configure mirrors or the output directory, use [`ProtocDownloader`].
 */
 
 use std::{
@@ -32,6 +32,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[cfg(unix)]
@@ -46,7 +47,8 @@ pub use error::Error;
 
 pub type CPUArch = versions::CPUArch;
 pub type OS = versions::OS;
-use versions::known_hash;
+
+use crate::versions::KnownVersion;
 
 // Cargo's build output environment variable. See:
 // https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts
@@ -57,13 +59,205 @@ const CARGO_BUILD_OUT_ENV_VAR: &str = "OUT_DIR";
 const PROST_PROTOC_ENV_VAR: &str = "PROTOC";
 
 const PROTOC_EXE_ZIP_PATH: &str = "bin/protoc";
-const DEFAULT_BASE_URL: &str = "https://github.com/";
+
+/// The base URL to download from Github.
+pub const GITHUB_BASE_URL: &str = "https://github.com/";
+
+// The timeout before failing a connection attempt.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Downloads protoc for use by prost-build or tonic-build.
+///
+/// See [`Self::download`] for detailed documentation.
+///
+/// ```no_run
+/// # fn main() -> Result<(), dlprotoc::Error> {
+/// dlprotoc::ProtocDownloader::new()
+///     .base_urls(["https://mirror.example.com", dlprotoc::GITHUB_BASE_URL])
+///     .output_dir("target/custom-protoc")
+///     .download()?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct ProtocDownloader {
+    base_urls: Vec<String>,
+    output_dir: Option<PathBuf>,
+    version: String,
+}
+
+impl Default for ProtocDownloader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProtocDownloader {
+    /// Creates a downloader with the default configuration:
+    /// * `base_urls` is set to [`GITHUB_BASE_URL`]
+    /// * `output_dir` is unset ([`Self::download`] will try the `OUT_DIR` environment variable).
+    /// * `version` is the latest known protoc release.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            base_urls: vec![GITHUB_BASE_URL.to_owned()],
+            output_dir: None,
+            version: versions::LATEST_VERSION.to_string(),
+        }
+    }
+
+    /// Sets the base URLs pointing to Github Releases mirrors to try, in order.
+    ///
+    /// We create URLs in the following format: `{base_url}/protocolbuffers/protobuf/releases/download/v{version}/protoc-{version}-{os}-{cpu}.zip`.
+    pub fn base_urls(&mut self, base_urls: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
+        self.base_urls = base_urls
+            .into_iter()
+            .map(|url| url.as_ref().to_string())
+            .collect();
+        self
+    }
+
+    /// Sets the base directory to create the versioned protoc output directory.
+    ///
+    /// If the directory does not exist, the downloader will attempt to create it.
+    pub fn output_dir(&mut self, output_dir: impl AsRef<Path>) -> &mut Self {
+        self.output_dir = Some(output_dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Sets the protoc version to download instead of the latest, eg `"36.2"`.
+    ///
+    /// [`Self::download`] returns an error if dlprotoc does not know the hash for the
+    /// version/platform combination.
+    pub fn version(&mut self, version: impl AsRef<str>) -> &mut Self {
+        self.version = version.as_ref().to_string();
+        self
+    }
+
+    /// Downloads and verifies protoc, extracts it, and sets `PROTOC` to the protoc exe path.
+    ///
+    /// If `output_dir` is not set, the downloader uses the `OUT_DIR` environment variable to find
+    /// the `target` directory used by Cargo. It searches upward for the first `CACHEDIR.TAG` file
+    /// that contains "created by cargo". If found, it creates and uses a subdirectory called
+    /// `.dlprotoc-cache`. This allows the protoc binary to be reused across different build
+    /// configurations. If the downloader cannot find the Cargo target directory, it will use
+    /// `OUT_DIR`.
+    ///
+    /// In all cases, download will create versioned directories named `protoc-{version}-{os}-{arch}`.
+    /// This allows it to support protoc version upgrades.
+    ///
+    /// The downloader tries the base URLs in order. If there are more URLs to try, it logs failures
+    /// to stderr and tries the next URL. If it fails with the last URL, it returns the error
+    /// without logging.
+    ///
+    /// # Errors
+    ///
+    /// * If no URLs are configurred.
+    /// * The protoc version/platform/cpu architecture is not known
+    /// * `output_dir` is set but is a file or cannot be created.
+    /// * `output_dir` and `OUT_DIR` are both not set.
+    /// * all downloads fail.
+    pub fn download(&self) -> Result<(), Error> {
+        if self.base_urls.is_empty() {
+            return Err(Error::from_string(
+                "no base URLs provided for downloading protoc".into(),
+            ));
+        }
+
+        let os = OS::current();
+        let cpu = CPUArch::current();
+        let protoc_version = KnownVersion::get(&self.version, os, cpu).ok_or_else(|| {
+            Error::from_string(format!(
+                "unknown protoc release version={} os={os} cpu={cpu}",
+                self.version,
+            ))
+        })?;
+        let output_dir = if let Some(output_dir) = &self.output_dir {
+            output_dir.clone()
+        } else {
+            // Find the cache path using CARGO_BUILD_OUT_ENV_VAR
+            let out_dir = std::env::var(CARGO_BUILD_OUT_ENV_VAR)
+                .map_err(|e| Error::with_prefix(format!("env var {CARGO_BUILD_OUT_ENV_VAR}"), e))?;
+
+            // Use Cargo's shared cache directory, or OUT_DIR when it cannot be located.
+            if let Some(target_dir) = find_target(Path::new(&out_dir)) {
+                target_dir.join(".dlprotoc-cache")
+            } else {
+                PathBuf::from(out_dir)
+            }
+        };
+        let unpack_dir_path = output_dir.join(format!(
+            "protoc-{}-{}-{}",
+            protoc_version.version, protoc_version.os, protoc_version.cpu
+        ));
+
+        // validate/create unpack_dir_path
+        match fs::metadata(&unpack_dir_path) {
+            Ok(stat) => {
+                if stat.is_file() {
+                    return Err(Error::from_string(format!(
+                        "unpack directory {unpack_dir_path:?} is a file, not a directory"
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&unpack_dir_path)?;
+            }
+            Err(e) => {
+                return Err(Error::with_prefix(
+                    format!("unpack directory {}: {e}", unpack_dir_path.display()),
+                    e,
+                ));
+            }
+        }
+
+        if has_executable_protoc(&unpack_dir_path) {
+            println!(
+                "dlprotoc: warning: not downloading; protoc already exists at {}",
+                unpack_dir_path.display()
+            );
+        } else {
+            let bytes = self.download_archive(&protoc_version.hash.into())?;
+            write_protoc_zip_data(&unpack_dir_path, &bytes)?;
+        }
+
+        unsafe {
+            std::env::set_var(
+                PROST_PROTOC_ENV_VAR,
+                unpack_dir_path.join(PROTOC_EXE_ZIP_PATH),
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns the protoc zip data from the first URL in `base_urls` that succeeds.
+    fn download_archive(&self, expected_hash: &Output<Sha256>) -> Result<Vec<u8>, Error> {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()?;
+        let mut last_error =
+            Error::from_string("no base URLs provided for downloading protoc".into());
+        for (index, base_url) in self.base_urls.iter().enumerate() {
+            let url = make_url(base_url, OS::current(), CPUArch::current(), &self.version);
+            match download_verified(&client, &url, expected_hash) {
+                Ok(data) => return Ok(data),
+                Err(error) => {
+                    if index + 1 < self.base_urls.len() {
+                        eprintln!("dlprotoc: failed downloading from {url}: {error}");
+                    }
+                    last_error = error;
+                }
+            }
+        }
+        Err(last_error)
+    }
+}
 
 /// Returns the path to the Cargo `target` directory that contains `out_dir`.
 ///
 /// This directory is usually named `target` but can be configured e.g. with `--target-dir`.
 /// To find it, we look for a [`CACHEDIR.TAG` file](https://bford.info/cachedir/) that contains
-/// "created by cargo" at the beginning of the file.
+/// "created by cargo" in the first `CACHEDIR_MAX_READ_BYTES` bytes of the file.
 fn find_target(out_dir: &Path) -> Option<&Path> {
     // From the specification: https://bford.info/cachedir/
     const CACHEDIR_FILE_NAME: &str = "CACHEDIR.TAG";
@@ -95,19 +289,6 @@ fn find_target(out_dir: &Path) -> Option<&Path> {
     None
 }
 
-fn protoc_distribution_path(out_dir: &Path) -> PathBuf {
-    let cache_dir = find_target(out_dir).map_or_else(
-        || out_dir.to_path_buf(),
-        |target| target.join(".dlprotoc-cache"),
-    );
-    cache_dir.join(format!(
-        "protoc-{}-{}-{}",
-        versions::LATEST_VERSION,
-        OS::current(),
-        CPUArch::current()
-    ))
-}
-
 /// Returns the URL to download the protoc release. The version is the format major.minor, such as "27.0".
 fn make_url(base_url: &str, os: OS, cpu: CPUArch, version: &str) -> String {
     let base_url = base_url.trim_end_matches('/');
@@ -116,21 +297,32 @@ fn make_url(base_url: &str, os: OS, cpu: CPUArch, version: &str) -> String {
     )
 }
 
-fn download_current(base_url: &str) -> Result<Vec<u8>, Error> {
-    let os = OS::current();
-    let cpu = CPUArch::current();
-    let version = versions::LATEST_VERSION;
-
-    let expected_hash = known_hash(os, cpu, version)?;
-    let url = make_url(base_url, os, cpu, version);
-    download_verified(&url, &expected_hash)
+/// Downloads protoc archive bytes from the first base URL that passes hash verification.
+///
+/// To use Github as a base URL, pass [`GITHUB_BASE_URL`] in `base_urls`.
+///
+/// # Errors
+///
+/// Returns the last download or hash verification error if all URLs fail, or an error if the
+/// list is empty or the HTTP client cannot be initialized.
+pub fn download_from_base_urls(
+    base_urls: &[&str],
+    expected_hash: &Output<Sha256>,
+) -> Result<Vec<u8>, Error> {
+    ProtocDownloader::new()
+        .base_urls(base_urls)
+        .download_archive(expected_hash)
 }
 
 /// Downloads `url` and verifies that its SHA-256 hash is `expected_hash`.
-fn download_verified(url: &str, expected_hash: &Output<Sha256>) -> Result<Vec<u8>, Error> {
+fn download_verified(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    expected_hash: &Output<Sha256>,
+) -> Result<Vec<u8>, Error> {
     const MAX_BODY_PREVIEW_BYTES: usize = 100;
 
-    let response = reqwest::blocking::get(url)?.error_for_status()?;
+    let response = client.get(url).send()?.error_for_status()?;
     let status = response.status();
     let final_url = response.url().clone();
     let headers = response.headers().clone();
@@ -169,61 +361,24 @@ fn hex_string(bytes: &[u8]) -> String {
     output
 }
 
-/// Hashes data using the algorithm used to verify protoc binaries (currently SHA-256). This should
-/// only be used by the `protochashes` tool.
+/// Hashes data using the algorithm used to verify protoc binaries (currently SHA-256). External
+/// callers should not use this. It is only exported to be used by the `protochashes` tool in the
+/// dlprotoc crate.
 #[must_use]
 pub fn protoc_hash(data: &[u8]) -> Output<Sha256> {
     Sha256::digest(data)
 }
 
-fn write_protoc(destination_dir: &Path, base_url: &str) -> Result<(), Error> {
-    // downloads protoc for the current platform, checking the hashes
-    let protoc_zip_bytes = download_current(base_url)?;
-
-    write_protoc_zip_data(destination_dir, &protoc_zip_bytes)
-}
-
 /// Downloads protoc into a cache and sets `PROTOC` so prost-build or tonic-build can find it.
 ///
-/// Intended to be called from a Cargo build script (`build.rs`). To download from a mirror instead
-/// of Github, see [`download_protoc_from_base_url`].
+/// Intended to be called from a Cargo build script (`build.rs`). To configure the downloader, see
+/// [`ProtocDownloader`].
 ///
 /// # Errors
 ///
-/// Returns an [`Error`] if it fails to fetch protoc over the Internet, fails to verify it, or
-/// fails to unzip it.
+/// See [`ProtocDownloader::download`].
 pub fn download_protoc() -> Result<(), Error> {
-    download_protoc_from_base_url(DEFAULT_BASE_URL)
-}
-
-/// Downloads protoc from a custom base URL into a cache and sets `PROTOC`.
-///
-/// This is the same as [`download_protoc`], downloads from a mirror instead of Github.
-/// The default base URL is `https://github.com/`. The URLs created by this crate look like:
-/// `{base_url}/protocolbuffers/protobuf/releases/download/v{version}/protoc-{version}-{os}-{arch}.zip`.
-///
-/// # Errors
-///
-/// See [`download_protoc`].
-pub fn download_protoc_from_base_url(base_url: &str) -> Result<(), Error> {
-    let out_dir = std::env::var(CARGO_BUILD_OUT_ENV_VAR)
-        .map_err(|e| Error::with_prefix(format!("env var {CARGO_BUILD_OUT_ENV_VAR}"), e))?;
-    let protoc_distribution_path = protoc_distribution_path(Path::new(&out_dir));
-    if protoc_distribution_path.exists() {
-        println!(
-            "dlprotoc: warning: not downloading; protoc already exists at {}",
-            protoc_distribution_path.display()
-        );
-    } else {
-        write_protoc(&protoc_distribution_path, base_url)?;
-    }
-
-    let protoc_path = protoc_distribution_path.join(PROTOC_EXE_ZIP_PATH);
-    unsafe {
-        std::env::set_var(PROST_PROTOC_ENV_VAR, protoc_path);
-    }
-
-    Ok(())
+    ProtocDownloader::new().download()
 }
 
 /// Extracts and checks a protoc archive, then renames it to `destination_dir`.
@@ -268,112 +423,95 @@ fn has_executable_protoc(directory: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, io::Write, process::Command};
+    use std::{
+        ffi::OsStr,
+        io::Write,
+        process::Command,
+        sync::{Arc, Mutex},
+    };
 
     use mockito::Server;
     use zip::{ZipWriter, write::SimpleFileOptions};
 
     use super::*;
+    use crate::test_support::{CACHEDIR_FILE_NAME, CACHEDIR_SIGNATURE, create_fake_target_dir};
     use versions::LATEST_VERSION;
 
     #[test]
     fn test_find_target() {
-        const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
-        const TAG: &str = "CACHEDIR.TAG";
-        const CARGO_COMMENT: &str = "# This file is a cache directory tag created by cargo.";
-        const INVALID: &str = "not a cache directory tag";
-        const CARGO_MARKER: &str = "created by cargo";
-        const READ_LIMIT: usize = 512;
+        const CACHEDIR_CARGO_STRING: &str = "created by cargo";
+        const CACHEDIR_MAX_READ_BYTES: usize = 512;
 
         let tempdir = tempfile::tempdir().unwrap();
         let target = tempdir.path().join("cargo-output");
+        create_fake_target_dir(&target).unwrap();
         let nested_target = target.join("debug/target");
         let out_dir = nested_target.join("build/test/out");
         fs::create_dir_all(&out_dir).unwrap();
+        let cachedir_file_path = target.join(CACHEDIR_FILE_NAME);
+        let nested_cachedir_file_path = nested_target.join(CACHEDIR_FILE_NAME);
+        let saved_cachedir_file_path = tempdir.path().join("saved-cache-tag");
+        let cargo_tag = fs::read_to_string(&cachedir_file_path).unwrap();
 
-        assert_eq!(find_target(&out_dir), None);
-        fs::write(nested_target.join(TAG), SIGNATURE).unwrap();
-        assert_eq!(find_target(&out_dir), None);
-        fs::write(
-            nested_target.join(TAG),
-            format!("{INVALID}\n{CARGO_COMMENT}\n"),
-        )
-        .unwrap();
-        assert_eq!(find_target(&out_dir), None);
-
-        let cargo_tag = format!("{SIGNATURE}\n{CARGO_COMMENT}\n");
-        fs::write(target.join(TAG), &cargo_tag).unwrap();
         assert_eq!(find_target(&out_dir), Some(target.as_path()));
         assert_eq!(find_target(&target), Some(target.as_path()));
 
-        fs::write(nested_target.join(TAG), SIGNATURE).unwrap();
+        fs::rename(&cachedir_file_path, &saved_cachedir_file_path).unwrap();
+        assert_eq!(find_target(&out_dir), None);
+        fs::write(&nested_cachedir_file_path, CACHEDIR_SIGNATURE).unwrap();
+        assert_eq!(find_target(&out_dir), None);
+        fs::write(
+            &nested_cachedir_file_path,
+            format!("not a cache directory tag\n{CACHEDIR_CARGO_STRING}\n"),
+        )
+        .unwrap();
+        assert_eq!(find_target(&out_dir), None);
+
+        fs::rename(&saved_cachedir_file_path, &cachedir_file_path).unwrap();
         assert_eq!(find_target(&out_dir), Some(target.as_path()));
-        fs::write(nested_target.join(TAG), &cargo_tag).unwrap();
+        fs::write(&nested_cachedir_file_path, CACHEDIR_SIGNATURE).unwrap();
+        assert_eq!(find_target(&out_dir), Some(target.as_path()));
+        fs::copy(&cachedir_file_path, &nested_cachedir_file_path).unwrap();
         assert_eq!(find_target(&out_dir), Some(nested_target.as_path()));
         assert_eq!(find_target(&nested_target), Some(nested_target.as_path()));
 
-        let padding = " ".repeat(READ_LIMIT - SIGNATURE.len() - CARGO_MARKER.len());
+        let padding = " ".repeat(
+            CACHEDIR_MAX_READ_BYTES - CACHEDIR_SIGNATURE.len() - CACHEDIR_CARGO_STRING.len(),
+        );
         fs::write(
-            nested_target.join(TAG),
-            format!("{SIGNATURE}{padding}{CARGO_MARKER}"),
+            &nested_cachedir_file_path,
+            format!("{CACHEDIR_SIGNATURE}{padding}{CACHEDIR_CARGO_STRING}"),
         )
         .unwrap();
         assert_eq!(find_target(&out_dir), Some(nested_target.as_path()));
         fs::write(
-            nested_target.join(TAG),
-            format!("{SIGNATURE} {padding}{CARGO_MARKER}"),
+            &nested_cachedir_file_path,
+            format!("{CACHEDIR_SIGNATURE} {padding}{CACHEDIR_CARGO_STRING}"),
         )
         .unwrap();
         assert_eq!(find_target(&out_dir), Some(target.as_path()));
 
-        fs::write(nested_target.join(TAG), format!(" {cargo_tag}")).unwrap();
+        fs::write(&nested_cachedir_file_path, format!(" {cargo_tag}")).unwrap();
         assert_eq!(find_target(&out_dir), Some(target.as_path()));
-        fs::remove_file(nested_target.join(TAG)).unwrap();
-        fs::create_dir(nested_target.join(TAG)).unwrap();
+        fs::remove_file(&nested_cachedir_file_path).unwrap();
+        fs::create_dir(&nested_cachedir_file_path).unwrap();
         assert_eq!(find_target(&out_dir), Some(target.as_path()));
-    }
-
-    #[test]
-    fn test_protoc_distribution_path() {
-        const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n";
-        let tempdir = tempfile::tempdir().unwrap();
-        let target = tempdir.path().join("cargo-output");
-        let debug_out = target.join("debug/build/example/out");
-        let release_out = target.join("release/build/example/out");
-        fs::create_dir_all(&debug_out).unwrap();
-        fs::create_dir_all(&release_out).unwrap();
-        let distribution = format!(
-            "protoc-{}-{}-{}",
-            LATEST_VERSION,
-            OS::current(),
-            CPUArch::current()
-        );
-
-        assert_eq!(
-            protoc_distribution_path(&debug_out),
-            debug_out.join(&distribution)
-        );
-        assert_eq!(
-            protoc_distribution_path(&release_out),
-            release_out.join(&distribution)
-        );
-
-        fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
-        let shared = target.join(".dlprotoc-cache").join(&distribution);
-        assert_eq!(protoc_distribution_path(&debug_out), shared);
-        assert_eq!(protoc_distribution_path(&release_out), shared);
     }
 
     #[test]
     fn test_make_url() {
-        let url = make_url(DEFAULT_BASE_URL, OS::Linux, CPUArch::X86_64, "27.0");
+        let url = make_url(GITHUB_BASE_URL, OS::Linux, CPUArch::X86_64, "27.0");
         assert_eq!(
             url,
             "https://github.com/protocolbuffers/protobuf/releases/download/v27.0/protoc-27.0-linux-x86_64.zip"
         );
 
-        let url = make_url(DEFAULT_BASE_URL, OS::OSX, CPUArch::AArch64, "26.1");
+        let url = make_url(GITHUB_BASE_URL, OS::OSX, CPUArch::AArch64, "26.1");
         assert_eq!(
             url,
             "https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-osx-aarch_64.zip"
@@ -404,14 +542,15 @@ mod tests {
     }
 
     #[test]
-    fn test_download_current_uses_base_url_and_verifies_hash() {
+    fn test_downloader_uses_base_url_and_verifies_hash() {
         const BODY: &str = "unexpected mirror content";
         let os = OS::current();
         let cpu = CPUArch::current();
         let path = format!(
             "/internal/mirror/github-releases/protocolbuffers/protobuf/releases/download/v{LATEST_VERSION}/protoc-{LATEST_VERSION}-{os}-{cpu}.zip"
         );
-        let expected_hash = hex_string(&known_hash(os, cpu, LATEST_VERSION).unwrap());
+        let expected_hash = hex_string(&KnownVersion::get(LATEST_VERSION, os, cpu).unwrap().hash);
+        let tempdir = tempfile::tempdir().unwrap();
         let mut server = Server::new();
         for suffix in ["", "/"] {
             let response = server
@@ -422,7 +561,12 @@ mod tests {
                 .create();
             let base_url = format!("{}/internal/mirror/github-releases{suffix}", server.url());
 
-            let error = download_current(&base_url).unwrap_err().to_string();
+            let error = ProtocDownloader::new()
+                .base_urls([&base_url])
+                .output_dir(tempdir.path().join("protoc"))
+                .download()
+                .unwrap_err()
+                .to_string();
             response.assert();
             assert!(
                 error.contains(&format!(
@@ -440,6 +584,109 @@ mod tests {
     }
 
     #[test]
+    fn test_mirrors_are_tried_in_order_until_hash_verification_succeeds() {
+        const BODY: &[u8] = b"expected archive";
+        let mut server = Server::new();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let base_urls: Vec<_> = (0..4)
+            .map(|index| format!("{}/{index}", server.url()))
+            .collect();
+        let mocks: Vec<_> = (0..4)
+            .map(|index| {
+                let path = make_url(
+                    &format!("/{index}"),
+                    OS::current(),
+                    CPUArch::current(),
+                    LATEST_VERSION,
+                );
+                let attempts = Arc::clone(&attempts);
+                server
+                    .mock("GET", path.as_str())
+                    .with_status(if index == 0 { 503 } else { 200 })
+                    .with_body_from_request(move |_| {
+                        attempts.lock().unwrap().push(index);
+                        if index == 1 {
+                            b"tampered archive".to_vec()
+                        } else {
+                            BODY.to_vec()
+                        }
+                    })
+                    .expect(usize::from(index != 3))
+                    .create()
+            })
+            .collect();
+        let data = ProtocDownloader::new()
+            .base_urls(base_urls)
+            .download_archive(&protoc_hash(BODY))
+            .unwrap();
+
+        assert_eq!(data, BODY);
+        assert_eq!(*attempts.lock().unwrap(), [0, 1, 2]);
+        for response in mocks {
+            response.assert();
+        }
+    }
+
+    #[test]
+    fn test_all_mirrors_failing_returns_the_last_error() {
+        let mut server = Server::new();
+        let first_path = make_url("/first", OS::current(), CPUArch::current(), LATEST_VERSION);
+        let last_path = make_url("/last", OS::current(), CPUArch::current(), LATEST_VERSION);
+        let first = server
+            .mock("GET", first_path.as_str())
+            .with_status(503)
+            .create();
+        let last = server
+            .mock("GET", last_path.as_str())
+            .with_status(404)
+            .create();
+        let first_url = format!("{}/first", server.url());
+        let last_url = format!("{}/last", server.url());
+
+        let error = ProtocDownloader::new()
+            .base_urls([&first_url, &last_url])
+            .download_archive(&protoc_hash(b"archive"))
+            .unwrap_err()
+            .to_string();
+
+        first.assert();
+        last.assert();
+        drop(server);
+        assert!(error.contains(&last_url), "{error}");
+        assert!(error.contains("404"), "{error}");
+        assert!(!error.contains(&first_url), "{error}");
+    }
+
+    #[test]
+    fn test_empty_mirror_list_is_rejected() {
+        let base_urls: &[&str] = &[];
+        let error = ProtocDownloader::new()
+            .base_urls(base_urls)
+            .download()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "no base URLs provided for downloading protoc"
+        );
+    }
+
+    #[test]
+    fn test_unknown_protoc_version_is_rejected() {
+        let error = ProtocDownloader::new()
+            .version("unknown-version")
+            .download()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "unknown protoc release version=unknown-version os={} cpu={}",
+                OS::current(),
+                CPUArch::current()
+            )
+        );
+    }
+
+    #[test]
     fn test_download_verified_accepts_matching_content() {
         const PATH: &str = "/protoc.zip";
         const BODY: &[u8] = b"expected archive";
@@ -452,7 +699,8 @@ mod tests {
             .create();
         let url = format!("{}{PATH}", server.url());
 
-        let data = download_verified(&url, &protoc_hash(BODY)).unwrap();
+        let client = reqwest::blocking::Client::new();
+        let data = download_verified(&client, &url, &protoc_hash(BODY)).unwrap();
         response.assert();
         drop(server);
         assert_eq!(data, BODY);
@@ -498,7 +746,8 @@ mod tests {
         let final_url = format!("{}{PATH}", server.url());
 
         let expected_hash = protoc_hash(EXPECTED_BODY);
-        let error = download_verified(&url, &expected_hash)
+        let client = reqwest::blocking::Client::new();
+        let error = download_verified(&client, &url, &expected_hash)
             .expect_err("an unexpected response must fail hash verification");
         response.assert();
         if let Some(response) = redirect_response {
@@ -562,7 +811,8 @@ mod tests {
             .create();
         let url = format!("{}{PATH}", server.url());
 
-        let error = download_verified(&url, &protoc_hash(EXPECTED_BODY)).unwrap_err();
+        let client = reqwest::blocking::Client::new();
+        let error = download_verified(&client, &url, &protoc_hash(EXPECTED_BODY)).unwrap_err();
         response.assert();
         drop(server);
         let expected_preview = format!(
@@ -620,7 +870,11 @@ mod tests {
         // set the PROTOC env var to "" so it gets reset when the test ends
         let reset_protoc_env_var = SetEnvForTest::set(PROST_PROTOC_ENV_VAR, "");
         let reset_out_dir_env_var = SetEnvForTest::set(CARGO_BUILD_OUT_ENV_VAR, tempdir.path());
-        download_protoc()?;
+        let output_dir = tempdir.path().join("custom-protoc");
+        ProtocDownloader::new()
+            .base_urls(["https://protoc-download.invalid", GITHUB_BASE_URL])
+            .output_dir(&output_dir)
+            .download()?;
         drop(reset_out_dir_env_var);
 
         let example_proto_path = tempdir.path().join("foo.proto");
@@ -637,6 +891,16 @@ message M {
 
         // run protoc to compile the test proto file
         let protoc_path = std::env::var(PROST_PROTOC_ENV_VAR)?;
+        assert_eq!(
+            Path::new(&protoc_path),
+            output_dir
+                .join(format!(
+                    "protoc-{LATEST_VERSION}-{}-{}",
+                    OS::current(),
+                    CPUArch::current()
+                ))
+                .join(PROTOC_EXE_ZIP_PATH)
+        );
         let output = Command::new(protoc_path)
             .arg(&example_proto_path)
             .arg(format!("--proto_path={}", tempdir.path().display()))
@@ -666,7 +930,6 @@ message M {
         );
     }
 
-    /// Tests most of the code without downloading anything.
     #[test]
     fn test_unpack_download_fake() {
         let mut zip_data = Vec::new();
