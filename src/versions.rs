@@ -624,6 +624,30 @@ const KNOWN_VERSIONS: &[KnownVersion] = &[
         version: "36.2",
         hash: hex!("228cc7add4616cc14ca5e80dee83209d44449a7aee95a914ae748fa374efb078"),
     },
+    KnownVersion {
+        os: OS::Linux,
+        cpu: CPUArch::AArch64,
+        version: "37.0",
+        hash: hex!("65c266336ad9eaa4ba9eea385ba33f226286dedb04f299bc428f359bafa78460"),
+    },
+    KnownVersion {
+        os: OS::Linux,
+        cpu: CPUArch::X86_64,
+        version: "37.0",
+        hash: hex!("afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88"),
+    },
+    KnownVersion {
+        os: OS::OSX,
+        cpu: CPUArch::AArch64,
+        version: "37.0",
+        hash: hex!("72926acc267c6da43ae81b8d1ba099c700a6a453d517e44ee12980f05cd59be5"),
+    },
+    KnownVersion {
+        os: OS::OSX,
+        cpu: CPUArch::X86_64,
+        version: "37.0",
+        hash: hex!("2ae4e1a0ca71e5739b744671869cce9fde774191d49da2fe88a945c2f8429cea"),
+    },
 ];
 
 #[cfg(test)]
