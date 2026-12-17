@@ -45,10 +45,11 @@ impl From<std::io::Error> for Error {
 
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
+        // reqwest's Display omits the underlying cause; Debug includes it.
         let message = if let Some(url) = e.url() {
-            format!("failed downloading protoc from url: {url}: {e}")
+            format!("failed downloading protoc from url: {url}: {e:?}")
         } else {
-            format!("failed downloading protoc: {e}")
+            format!("failed downloading protoc: {e:?}")
         };
         Self::from_string(message)
     }
